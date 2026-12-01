@@ -25,6 +25,7 @@ class MainControllerTurnConfiguredTest {
         mockMvc.perform(get("/"))
                 .andExpect(model().attribute("iceServersJson",
                         "[{\"urls\":\"stun:stun.l.google.com:19302\"},"
-                        + "{\"urls\":\"turn:example.com:3478\",\"username\":\"user1\",\"credential\":\"pass1\"}]"));
+                        + "{\"urls\":\"turn:example.com:3478\",\"username\":\"user1\",\"credential\":\"pass1\"},"
+                        + "{\"urls\":\"turn:example.com:3478?transport=tcp\",\"username\":\"user1\",\"credential\":\"pass1\"}]"));
     }
 }

@@ -44,6 +44,7 @@ const HANDSHAKE_TIMEOUT_MS = 120000;    // sender stops waiting for receiver aft
 const DIALOG_TIMEOUT_MS = 90000;        // auto-decline incoming dialog after 90s of inactivity
 const PROGRESS_ACK_INTERVAL_MS = 250;   // receiver -> sender progress sync, throttled to avoid flooding the channel
 const COMPLETION_ACK_TIMEOUT_MS = 10000; // sender waits this long for a final progress-ack before reporting failure
+const FINAL_ACK_FLUSH_MS = 1000;         // receiver keeps the channel open this long so final-ack can flush
 const ICE_DISCONNECTED_TIMEOUT_MS = 15000; // if ICE stays 'disconnected' this long, give up
 const STALL_TIMEOUT_MS = 30000;         // if no bytes transferred in this window, close the connection
 
@@ -74,6 +75,7 @@ const newConnectionState = () => ({
     pendingFinalize: 0,
     doneReceived: false,
     finalAckSent: false,
+    receiverCloseScheduled: false,
     expectedFiles: null,
     fileOutcomes: null,
     batchId: null,
@@ -222,7 +224,7 @@ const resetStallTimer = (conn, remoteId) => {
     conn.stallTimer = setTimeout(() => {
         if (!conn.aborted) {
             UI.showAlert('Transfer stalled — no data for 30s. Connection closed.', 'error');
-            closeConnection(remoteId);
+            closeConnection(remoteId, conn);
         }
     }, STALL_TIMEOUT_MS);
 };
@@ -253,6 +255,7 @@ const allFilesFinalized = (conn) => {
 // recorded outcome, otherwise closeConnection() can run out from under a pending
 // hash/verify/download.
 const finishReceivingIfReady = (conn, remoteId) => {
+    if (conn.aborted) return;
     if (!conn.doneReceived || conn.pendingFinalize > 0) return;
     if (!allFilesFinalized(conn)) return;
 
@@ -272,6 +275,34 @@ const finishReceivingIfReady = (conn, remoteId) => {
         });
     }
 
+    // The final-ack is the only signal that lets the sender report success. Do not close the
+    // data channel in the same task that queues it: on a relay/high-RTT path the queued frame
+    // can be discarded by the immediate SCTP teardown, leaving the receiver at "received" and
+    // the sender at "could not be confirmed". Give the frame the same flush window the sender
+    // uses for its trailing 'done' message.
+    if (!conn.receiverCloseScheduled) {
+        conn.receiverCloseScheduled = true;
+        // The transfer is complete: disable the watchdogs before the flush delay, otherwise a
+        // late 'disconnected' event can show "Transfer failed" after the success alert.
+        if (conn.iceDisconnectedTimer) {
+            clearTimeout(conn.iceDisconnectedTimer);
+            conn.iceDisconnectedTimer = null;
+        }
+        if (conn.stallTimer) {
+            clearTimeout(conn.stallTimer);
+            conn.stallTimer = null;
+        }
+        // Arm the teardown before any UI callback can throw and strand the old connection.
+        setTimeout(() => closeConnection(remoteId, conn), FINAL_ACK_FLUSH_MS);
+        // Free the transfer slot immediately so a back-to-back transfer to the same peer is not
+        // rejected as "concurrent". The old connection is kept only for the flush delay and is
+        // torn down identity-safely below, so it cannot close a newer connection.
+        if (connections.get(remoteId) === conn) {
+            connections.delete(remoteId);
+            notifyActiveTransfersChanged();
+        }
+    }
+
     silenceConnectionEvents(conn);
     if (conn.batchFiles && conn.batchFiles.length > 1) {
         const failedCount = conn.failedFiles ? Object.keys(conn.failedFiles).length : 0;
@@ -287,7 +318,6 @@ const finishReceivingIfReady = (conn, remoteId) => {
         }
     }
     UI.updateTransferSpeed(0, remoteId);
-    closeConnection(remoteId);
 };
 
 const reportSendSuccess = (conn, remoteId) => {
@@ -301,6 +331,24 @@ const reportSendSuccess = (conn, remoteId) => {
     }
     silenceConnectionEvents(conn);
 
+    // Disable the late-failure watchdog before the flush window; the transfer is already done.
+    if (conn.iceDisconnectedTimer) {
+        clearTimeout(conn.iceDisconnectedTimer);
+        conn.iceDisconnectedTimer = null;
+    }
+
+    // Arm the identity-safe teardown before any UI callback can throw and strand the channel.
+    setTimeout(() => closeConnection(remoteId, conn), FINAL_ACK_FLUSH_MS);
+
+    // Free the connection slot immediately so a re-send to the same device can start right
+    // away. The delayed closeConnection only tears down the now-idle channel and hides the
+    // progress bar after the usual grace period (it receives the conn explicitly and will not
+    // touch a newer connection that took the slot).
+    if (connections.get(remoteId) === conn) {
+        connections.delete(remoteId);
+        notifyActiveTransfersChanged();
+    }
+
     const displayName = NameGenerator.getDisplayName(remoteId);
     const failedCount = conn.failedFiles ? Object.keys(conn.failedFiles).length : 0;
     const total = conn.files ? conn.files.length : 0;
@@ -311,17 +359,6 @@ const reportSendSuccess = (conn, remoteId) => {
     UI.updateProgress(remoteId, 100, summary);
     UI.updateTransferSpeed(0, remoteId);
     UI.showAlert(summary, failedCount === 0 ? 'success' : 'error');
-
-    // Free the connection slot immediately so a re-send to the same device can start right
-    // away. The delayed closeConnection below only tears down the now-idle channel and hides
-    // the progress bar after the usual grace period (it receives the conn explicitly because
-    // the map entry is already gone).
-    connections.delete(remoteId);
-    notifyActiveTransfersChanged();
-
-    // Keep the channel open for a moment so the trailing 'done' control message can still
-    // reach the receiver before we tear down.
-    setTimeout(() => closeConnection(remoteId, conn), 1000);
 
     notifyTransferComplete();
 };
@@ -337,7 +374,7 @@ const reportSendFailure = (conn, remoteId, message) => {
     }
     silenceConnectionEvents(conn);
     UI.showAlert(message, 'error');
-    closeConnection(remoteId);
+    closeConnection(remoteId, conn);
 };
 
 // Inspects the negotiated ICE candidate pair to tell whether data is flowing
@@ -393,7 +430,7 @@ const wireIceCandidate = (conn, remoteId, selfId, onIceStable) => {
                 if (conn.peerConnection &&
                         conn.peerConnection.iceConnectionState === 'disconnected') {
                     UI.showAlert('Connection dropped — transfer failed.', 'error');
-                    closeConnection(remoteId);
+                    closeConnection(remoteId, conn);
                 }
             }, ICE_DISCONNECTED_TIMEOUT_MS);
         } else if (state === 'failed') {
@@ -402,7 +439,7 @@ const wireIceCandidate = (conn, remoteId, selfId, onIceStable) => {
                 + '). Check that both devices are on the same network.',
                 'error'
             );
-            closeConnection(remoteId);
+            closeConnection(remoteId, conn);
         } else if ((state === 'connected' || state === 'completed') && typeof onIceStable === 'function') {
             onIceStable();
         }
@@ -412,7 +449,7 @@ const wireIceCandidate = (conn, remoteId, selfId, onIceStable) => {
         console.log('[WebRTC] Connection state for ' + remoteId + ':', state);
         if (state === 'failed') {
             UI.showAlert('Peer connection failed: ' + NameGenerator.getDisplayName(remoteId), 'error');
-            closeConnection(remoteId);
+            closeConnection(remoteId, conn);
         }
     };
 };
@@ -608,7 +645,7 @@ const sendNextFile = async (conn, remoteId) => {
         }));
     } catch (err) {
         UI.showAlert('Send error: ' + err.message, 'error');
-        closeConnection(remoteId);
+        closeConnection(remoteId, conn);
         return;
     }
 
@@ -638,7 +675,7 @@ const streamFile = (conn, remoteId, file, onDone) => {
                 conn.dataChannel.send(e.target.result);
             } catch (err) {
                 UI.showAlert('Send error: ' + err.message, 'error');
-                closeConnection(remoteId);
+                closeConnection(remoteId, conn);
                 return;
             }
             const bytes = e.target.result.byteLength;
@@ -664,7 +701,7 @@ const streamFile = (conn, remoteId, file, onDone) => {
         };
         reader.onerror = () => {
             UI.showAlert('Failed to read ' + file.name + ': ' + (reader.error && reader.error.message), 'error');
-            closeConnection(remoteId);
+            closeConnection(remoteId, conn);
         };
         reader.readAsArrayBuffer(slice);
     };
@@ -786,6 +823,9 @@ const finalizeCurrentFile = (conn, remoteId, fileMeta, chunks, isOnlyFile) => {
 // ----- Receiver: batch-aware message handler -----------------------------
 const handleIncomingMessage = (conn, remoteId, data) => {
     if (conn.aborted) return;
+    // A peer must not append more files/chunks after the batch's trailing 'done'. The brief
+    // final-ack flush window would otherwise accept a late header and trigger another download.
+    if (conn.doneReceived) return;
 
     // Control messages arrive as text
     if (typeof data === 'string') {
@@ -969,6 +1009,11 @@ const WebRTCService = {
             let dataChannelOpen = false;
             let iceStable = false;
             const tryStartTransfer = () => {
+                if (conn.aborted) return;
+                // ICE can report 'connected' and then 'completed' while the data channel opens
+                // between those two events. Both callbacks would otherwise call sendBatch(),
+                // resetting fileIndex and interleaving two chunk loops into one corrupted stream.
+                if (conn.transferStarted) return;
                 if (!dataChannelOpen || !iceStable) return;
                 if (conn.handshakeTimer) {
                     clearTimeout(conn.handshakeTimer);
@@ -984,6 +1029,18 @@ const WebRTCService = {
                 tryStartTransfer();
             });
 
+            const rearmCompletionTimer = () => {
+                if (!conn.completionTimer) return;
+                clearTimeout(conn.completionTimer);
+                conn.completionTimer = setTimeout(() => {
+                    conn.completionTimer = null;
+                    reportSendFailure(
+                        conn, targetId,
+                        'Transfer to ' + NameGenerator.getDisplayName(targetId) + ' could not be confirmed — it may have failed.'
+                    );
+                }, COMPLETION_ACK_TIMEOUT_MS);
+            };
+
             conn.dataChannel = conn.peerConnection.createDataChannel('fileTransfer', { ordered: true });
             conn.dataChannel.binaryType = 'arraybuffer';
             conn.dataChannel.onopen = () => {
@@ -992,7 +1049,7 @@ const WebRTCService = {
             };
             conn.dataChannel.onerror = (err) => {
                 UI.showAlert('Send channel error: ' + (err.message || err.type || 'unknown'), 'error');
-                closeConnection(targetId);
+                closeConnection(targetId, conn);
             };
             conn.dataChannel.onmessage = (e) => {
                 if (conn.aborted) return;
@@ -1021,21 +1078,17 @@ const WebRTCService = {
                     // declare failure before verification completes. Each 'alive' re-arms
                     // the completion timer, so a slow SHA-256 never trips the 10s timeout.
                     resetStallTimer(conn, targetId);
-                    if (conn.completionTimer) {
-                        clearTimeout(conn.completionTimer);
-                        conn.completionTimer = setTimeout(() => {
-                            conn.completionTimer = null;
-                            reportSendFailure(
-                                conn, targetId,
-                                'Transfer to ' + NameGenerator.getDisplayName(targetId) + ' could not be confirmed — it may have failed.'
-                            );
-                        }, COMPLETION_ACK_TIMEOUT_MS);
-                    }
+                    rearmCompletionTimer();
                 } else if (msg.type === 'progress-ack') {
                     if (conn.finalAckReceived) return; // completion already decided
                     const doneBytes = msg.totalDoneBytes || 0;
                     resetStallTimer(conn, targetId); // receiver is alive — reset watchdog
                     conn.lastAckDoneBytes = doneBytes;
+                    // The completion timer starts when 'done' is queued, while up to a full
+                    // send buffer (~1 MB) may still be draining. A progress-ack proves the
+                    // receiver is still consuming bytes, so it must extend that deadline too;
+                    // otherwise a slow relay/mobile link false-fails while the file is arriving.
+                    rearmCompletionTimer();
 
                     // Ordinary byte-progress acks NEVER complete a batch: having every byte
                     // does not mean every hash verification has settled. Completion comes
@@ -1083,7 +1136,7 @@ const WebRTCService = {
             conn.handshakeTimer = setTimeout(() => {
                 if (!conn.transferStarted) {
                     UI.showAlert('Receiver did not respond — transfer cancelled.', 'error');
-                    closeConnection(targetId);
+                    closeConnection(targetId, conn);
                 }
             }, HANDSHAKE_TIMEOUT_MS);
 
@@ -1101,7 +1154,7 @@ const WebRTCService = {
             });
         } catch (err) {
             UI.showAlert('Failed to start transfer: ' + err.message, 'error');
-            closeConnection(targetId);
+            closeConnection(targetId, conn);
         }
     },
 
@@ -1112,7 +1165,8 @@ const WebRTCService = {
         if (data.offerRefused) {
             UI.showAlert(NameGenerator.getDisplayName(remoteId) + ' is unreachable.', 'error');
             UI.updateTransferSpeed(0, remoteId);
-            closeConnection(remoteId);
+            const refusedConn = connections.get(remoteId);
+            if (refusedConn) closeConnection(remoteId, refusedConn);
             return;
         }
 
@@ -1159,7 +1213,7 @@ const WebRTCService = {
                     senderDeviceId: deviceId,
                     decline: true
                 });
-                closeConnection(remoteId);
+                closeConnection(remoteId, conn);
             }
             return;
         }
@@ -1169,7 +1223,7 @@ const WebRTCService = {
             if (conn) {
                 UI.showAlert(NameGenerator.getDisplayName(remoteId) + ' declined the transfer.', 'info');
                 UI.updateTransferSpeed(0, remoteId);
-                closeConnection(remoteId);
+                closeConnection(remoteId, conn);
             }
             return;
         }
@@ -1192,7 +1246,7 @@ const WebRTCService = {
                 UI.updateProgress(remoteId, 0, 'Receiver accepted — establishing connection…');
             } catch (err) {
                 UI.showAlert('Connection error: ' + err.message, 'error');
-                closeConnection(remoteId);
+                closeConnection(remoteId, conn);
             }
         } else if (data.candidate) {
             // Guard against null peerConnection (placeholder state while dialog is shown)
@@ -1238,6 +1292,8 @@ const WebRTCService = {
         conn.lastUiUpdate = 0;
         conn.pendingFinalize = 0;
         conn.doneReceived = false;
+        conn.transferStarted = false;
+        conn.receiverCloseScheduled = false;
         conn.aborted = false;
         stopFinalizeAlive(conn);
 
@@ -1261,7 +1317,7 @@ const WebRTCService = {
                 e.channel.onmessage = (msg) => handleIncomingMessage(conn, remoteId, msg.data);
                 e.channel.onerror = (err) => {
                     UI.showAlert('Receive channel error: ' + (err.message || err.type || 'unknown'), 'error');
-                    closeConnection(remoteId);
+                    closeConnection(remoteId, conn);
                 };
             };
 
@@ -1287,7 +1343,7 @@ const WebRTCService = {
             });
         } catch (err) {
             UI.showAlert('Failed to accept transfer: ' + err.message, 'error');
-            closeConnection(remoteId);
+            closeConnection(remoteId, conn);
         }
     },
 

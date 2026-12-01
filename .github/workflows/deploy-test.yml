@@ -44,12 +44,38 @@ jobs:
           username: ${{ secrets.TEST_SERVER_USER }}
           key: ${{ secrets.TEST_SERVER_SSH_KEY }}
           script: |
+            set -eu
             echo ${{ secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.repository_owner }} --password-stdin
             docker pull ghcr.io/${{ github.repository_owner }}/mairdrop:test
-            docker stop mairdrop || true
-            docker rm mairdrop || true
-            docker run -d --name mairdrop -p 127.0.0.1:8080:8080 --restart always \
+
+            # Derive the bridge gateway BEFORE stopping anything: nginx reaches the container
+            # through it, and a custom docker0 address pool must not silently disable XFF.
+            TRUSTED_PROXY_IP=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+            if [ -z "$TRUSTED_PROXY_IP" ]; then
+              echo "Could not determine the Docker bridge gateway"; exit 1
+            fi
+
+            docker stop mairdrop mairdrop-app || true
+            docker rm mairdrop mairdrop-app || true
+
+            CID=$(docker run -d --name mairdrop -p 127.0.0.1:8080:8080 --restart always \
+              -e MAIRDROP_TRUSTED_PROXY_IPS="$TRUSTED_PROXY_IP" \
               -e WEBRTC_TURN_URL="${{ secrets.TEST_TURN_URL }}" \
               -e WEBRTC_TURN_USERNAME="${{ secrets.TEST_TURN_USERNAME }}" \
               -e WEBRTC_TURN_CREDENTIAL="${{ secrets.TEST_TURN_CREDENTIAL }}" \
-              ghcr.io/${{ github.repository_owner }}/mairdrop:test
+              ghcr.io/${{ github.repository_owner }}/mairdrop:test)
+            test -n "$CID"
+            docker inspect -f '{{.State.Running}}' "$CID" | grep -qx true
+            docker inspect -f '{{.Config.Image}}' "$CID" | grep -q 'mairdrop:test'
+
+            # Smoke tests: the new container must answer on loopback AND through nginx.
+            for i in $(seq 1 30); do
+              if curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:8080/; then break; fi
+              sleep 1
+            done
+            curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:8080/ || { docker logs --tail 100 mairdrop; exit 1; }
+            for i in $(seq 1 10); do
+              if curl -fsSL --max-time 15 -o /dev/null https://test.mairdrop.online/; then break; fi
+              sleep 2
+            done
+            curl -fsSL --max-time 15 -o /dev/null https://test.mairdrop.online/ || { docker logs --tail 100 mairdrop; exit 1; }

@@ -56,4 +56,26 @@ test.describe('Device discovery', () => {
     expect(Array.isArray(parsed)).toBe(true);
     expect(parsed[0].urls).toBe('stun:stun.l.google.com:19302');
   });
+
+  test('static client assets are revalidated so a deploy cannot leave stale JS cached', async ({ request }) => {
+    const response = await request.get('/js/webrtc-service.js');
+    expect(response.ok()).toBe(true);
+    expect(response.headers()['cache-control']).toContain('no-cache');
+    expect(response.headers()['cache-control']).toContain('must-revalidate');
+  });
+
+  test('HTML is not cached and points at versioned client assets', async ({ page, request }) => {
+    const html = await request.get('/');
+    expect(html.headers()['cache-control']).toContain('no-store');
+
+    await page.goto('/');
+    const srcs = await page.locator('script[src^="/js/"]')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('src')));
+    expect(srcs).toHaveLength(5);
+    for (const src of srcs) {
+      expect(src).toMatch(/\?v=[a-z0-9]+$/);
+    }
+    const css = await page.locator('link[rel="stylesheet"]').getAttribute('href');
+    expect(css).toContain('?v=');
+  });
 });

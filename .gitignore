@@ -43,3 +43,25 @@ node_modules/
 playwright-report/
 test-results/
 blob-report/
+
+### Secrets / local credentials (never commit) ###
+.env*
+!.env.example
+application-*.properties
+!application-test.properties
+application-*.yml
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ppk
+*.p8
+id_rsa*
+id_ed25519*
+id_ecdsa*
+.npmrc
+.netrc
+credentials*.json
+service-account*.json
