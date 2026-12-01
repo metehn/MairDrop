@@ -104,7 +104,17 @@ public class DeviceService {
             sessionToDevice.remove(sessionId);
             return false;
         }
-        devices.remove(deviceId);
+        // Atomic remove-if-same: a reconnect can install a new DeviceSession between the
+        // read above and this call. A plain remove(deviceId) would then delete the fresh
+        // registration, leaving the device unable to receive offers after a refresh.
+        if (!devices.remove(deviceId, session)) {
+            log.warn("Stale disconnect ignored for device {} (session was replaced during unregister)",
+                    deviceId);
+            // Do not touch sessionToDevice here: a duplicate /app/register for this same
+            // session id may already have installed the replacement mapping. The replacement's
+            // own disconnect (or a later registration) will clean it up.
+            return false;
+        }
         if (session.getSessionId() != null) {
             sessionToDevice.remove(session.getSessionId());
         }

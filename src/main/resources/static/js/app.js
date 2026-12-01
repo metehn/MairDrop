@@ -238,7 +238,7 @@ const refreshDeviceList = () => {
 };
 
 const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500MB limit to prevent browser RAM exhaustion
-const MAX_FILES_PER_BATCH = 100; // keep multi-file offer metadata well below the server's 1MB message limit
+const MAX_FILES_PER_BATCH = 100; // keep multi-file offer metadata well below the server's 128 KB message limit
 
 const onFilesSelected = (files) => {
     if (!files || files.length === 0) return;

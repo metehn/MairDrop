@@ -178,4 +178,90 @@ test.describe('File transfer', () => {
       await contextB.close();
     }
   });
+
+  // Regression guard for the native WebSocket frame limit: Spring's STOMP
+  // setMessageSizeLimit(128 KB) does not raise Tomcat's individual text-frame limit, which
+  // StompSubProtocolHandler otherwise leaves at ~16 KB. A 100-file offer with long names
+  // (~20.7 KB) exceeds that even though it is far below the STOMP limit; WebSocketConfig
+  // raises the native text buffer to 192 KB so the offer is not cut off.
+  test('large multi-file offer exceeds the default WebSocket frame limit but still transfers', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const runId = Date.now();
+    const longSuffix = 'x'.repeat(140);
+    const tempFiles = [];
+
+    const contextA = await browser.newContext();
+    const contextB = await browser.newContext();
+    const pageA = await contextA.newPage();
+    const pageB = await contextB.newPage();
+
+    try {
+      for (let i = 0; i < 100; i++) {
+        const filePath = path.join(os.tmpdir(), `mairdrop-e2e-big-${runId}-${i}-${longSuffix}.bin`);
+        fs.writeFileSync(filePath, 'z');
+        tempFiles.push(filePath);
+      }
+      await pageA.goto('/');
+      await pageB.goto('/');
+
+      const nameB = await pageB.locator('#deviceIdSpan').textContent();
+      await expect(pageA.locator('#deviceList')).toContainText(nameB);
+
+      await pageA.setInputFiles('#fileInput', tempFiles);
+      await expect(pageA.locator('#fileCountLabel')).toHaveText('Selected files (100)');
+      await pageA.getByRole('button', { name: '📤 Send' }).click();
+      await pageB.getByRole('button', { name: '✓ Accept' }).click();
+
+      await expect(pageA.locator('#alertContainer')).toContainText('All files sent', { timeout: 60000 });
+      await expect(pageB.locator('#alertContainer')).toContainText(/All 100 files received/, { timeout: 60000 });
+      await expect(pageB.locator('#receivedFilesPanel .received-file-item')).toHaveCount(100);
+    } finally {
+      await contextA.close();
+      await contextB.close();
+      tempFiles.forEach((filePath) => fs.rmSync(filePath, { force: true }));
+    }
+  });
+
+  // The receiver keeps the data channel open briefly after final-ack so the ack can flush.
+  // It must free the transfer slot immediately, otherwise a back-to-back offer to the same
+  // peer is treated as a concurrent transfer and declined.
+  test('back-to-back transfers to the same peer both succeed', async ({ browser }) => {
+    test.setTimeout(60_000);
+    const runId = Date.now();
+    const first = path.join(os.tmpdir(), `mairdrop-e2e-backtoback-${runId}-1.bin`);
+    const second = path.join(os.tmpdir(), `mairdrop-e2e-backtoback-${runId}-2.bin`);
+    fs.writeFileSync(first, Buffer.alloc(256 * 1024, 'a'));
+    fs.writeFileSync(second, Buffer.alloc(256 * 1024, 'b'));
+
+    const contextA = await browser.newContext();
+    const contextB = await browser.newContext();
+    const pageA = await contextA.newPage();
+    const pageB = await contextB.newPage();
+
+    try {
+      await pageA.goto('/');
+      await pageB.goto('/');
+      const nameB = await pageB.locator('#deviceIdSpan').textContent();
+      await expect(pageA.locator('#deviceList')).toContainText(nameB);
+
+      const send = async (filePath) => {
+        await pageA.setInputFiles('#fileInput', filePath);
+        const row = pageA.locator('.device-item').filter({ hasText: nameB });
+        await row.locator('button.device-send-btn').click();
+        await pageB.getByRole('button', { name: '✓ Accept' }).click();
+        await expect(pageA.locator('#alertContainer')).toContainText('All files sent', { timeout: 30000 });
+        await expect(pageB.locator('#alertContainer')).toContainText('File received', { timeout: 30000 });
+      };
+
+      await send(first);
+      await pageA.evaluate(() => { document.getElementById('alertContainer').innerHTML = ''; });
+      await pageB.evaluate(() => { document.getElementById('alertContainer').innerHTML = ''; });
+      await send(second);
+    } finally {
+      await contextA.close();
+      await contextB.close();
+      fs.rmSync(first, { force: true });
+      fs.rmSync(second, { force: true });
+    }
+  });
 });

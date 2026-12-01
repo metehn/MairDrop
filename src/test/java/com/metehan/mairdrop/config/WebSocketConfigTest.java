@@ -3,6 +3,7 @@ package com.metehan.mairdrop.config;
 import com.metehan.mairdrop.service.ConnectionIdentityRegistry;
 import com.metehan.mairdrop.util.CommonConstants;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.messaging.simp.stomp.StompHeaders;
@@ -12,6 +13,7 @@ import org.springframework.web.socket.WebSocketHttpHeaders;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
 import org.springframework.web.socket.config.annotation.WebSocketTransportRegistration;
 import org.springframework.web.socket.messaging.WebSocketStompClient;
+import org.springframework.web.socket.server.standard.ServletServerContainerFactoryBean;
 import org.springframework.web.socket.sockjs.client.SockJsClient;
 import org.springframework.web.socket.sockjs.client.WebSocketTransport;
 
@@ -26,6 +28,22 @@ class WebSocketConfigTest {
 
     @LocalServerPort
     private int port;
+
+    @Autowired
+    private ServletServerContainerFactoryBean webSocketContainer;
+
+    @Test
+    void nativeWebSocketFrameBuffersStayBounded() {
+        // Native frames are bounded well below the old 1 MB pre-auth allocation. 192 KB text
+        // leaves headroom above the 128 KB aggregated STOMP message limit so SockJS/STOMP
+        // framing cannot be rejected by Tomcat before the decoder sees the message.
+        assertEquals(Integer.valueOf(192 * 1024), webSocketContainer.getMaxTextMessageBufferSize());
+        assertEquals(Integer.valueOf(16 * 1024), webSocketContainer.getMaxBinaryMessageBufferSize());
+        // The factory's getObject() is the live JSR-356 container; this catches a bean that is
+        // configured but never applied.
+        assertEquals(Integer.valueOf(192 * 1024),
+                webSocketContainer.getObject().getDefaultMaxTextMessageBufferSize());
+    }
 
     @Test
     void testWebSocketConnection() throws Exception {
@@ -63,7 +81,7 @@ class WebSocketConfigTest {
 
         // These feed the SubProtocolWebSocketHandler (send limits) and the StompSubProtocolHandler
         // (message size) — the properties removed from application.properties were never consumed.
-        assertEquals(1024 * 1024, registration.getMessageSizeLimit(), "STOMP text/binary messages capped at 1 MB");
+        assertEquals(128 * 1024, registration.getMessageSizeLimit(), "aggregated STOMP messages capped at 128 KB");
         assertEquals(512 * 1024, registration.getSendBufferSizeLimit(), "outbound buffer capped at 512 KB");
         assertEquals(10_000, registration.getSendTimeLimit(), "a slow consumer may pin the queue for at most 10 s");
     }
